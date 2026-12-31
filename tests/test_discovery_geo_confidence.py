@@ -1,4 +1,4 @@
-"""Integration check: radius search excludes low-confidence coordinates.
+"""Integration checks for city presets and radius search.
 
 Needs a real Postgres+PostGIS (the filter is a ``ST_DWithin`` query), so it
 skips automatically when the database is unreachable — same pattern as
@@ -11,8 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
+from app.api import discovery
 from app.core.config import get_settings
 from app.main import app
+from app.models.event import Event
+from app.services.concierge import parse_intent_prompt
 
 SF_LAT, SF_LNG = 37.7749, -122.4194
 
@@ -115,3 +118,79 @@ def test_radius_search_can_opt_into_low_confidence_locations(seeded_events) -> N
 
     assert response.status_code == 200
     assert "geo-confidence-guess" in _titles(response)
+
+
+@pytest.fixture
+def city_weekend(isolated_events_session):
+    session = isolated_events_session
+
+    def show(title, point, *, address=None, confidence=0.9, start="2026-10-03T19:30:00-07:00"):
+        event = Event(
+            title=title, venue_name="SFJAZZ Center - SF Jazz" if title == "Hiromi" else None,
+            raw_address=address, source_name="test", source_tier=2,
+            location=f"POINT({point})", location_confidence=confidence,
+            start_at=datetime.fromisoformat(start),
+        )
+        session.add(event)
+        session.flush()
+        return event.id
+
+    ids = {
+        "sat": show("Hiromi", "-122.4214 37.7762", address="201 Franklin Street"),
+        "sun": show("Hiromi", "-122.4214 37.7762", address="201 Franklin Street",
+                    start="2026-10-04T19:00:00-07:00"),
+        "oakland": show(
+            "San Francisco on tour", "-122.2711 37.8044", address="Club, San Francisco, CA",
+        ),
+        "sacramento": show("San Francisco orchestra", "-121.4944 38.5816"),
+        "sj": show("Concert", "-121.8863 37.3382"),
+        "unknown": show("San Francisco on tour", "-122.4194 37.7749", confidence=0.3),
+        "city_only": show(
+            "Open house", "-122.4194 37.7749", confidence=0.3,
+            address="Hall, San Francisco, CA", start="2026-10-02T13:00:00-07:00",
+        ),
+        "south_sf": show("Workshop", "-122.4194 37.7749", confidence=0.3,
+                         address="Hall, South San Francisco, CA"),
+    }
+    session.expire_all()
+    return ids
+
+
+def test_city_presets_use_location_before_display_text(city_weekend):
+    weekend = city_weekend
+    client = TestClient(app)
+
+    def search(**filters):
+        response = client.get("/events", params={
+            "include_past": True, "start_at": "2026-10-02T00:00:00-07:00",
+            "end_at": "2026-10-04T23:59:59-07:00", **filters,
+        })
+        assert response.status_code == 200
+        assert int(response.headers["X-Total-Count"]) == len(response.json())
+        return {event["id"]: event for event in response.json()}
+
+    assert set(search()) == set(weekend.values())
+    radius = dict(lat=37.7749, lng=-122.4194, radius_miles=35)
+    shows = {weekend["sat"], weekend["sun"]}
+    assert set(search(**radius)) == shows | {weekend["oakland"]}
+    sf = search(location_preset="sf")
+    assert set(sf) == shows | {weekend["city_only"]}
+    assert sf[weekend["city_only"]]["location_confidence"] == 0.3
+    assert set(search(location_preset="sf", **radius)) == shows
+    assert set(search(location_preset="oakland")) == {weekend["oakland"]}
+    assert set(search(location_preset="san_jose")) == {weekend["sj"]}
+
+
+@pytest.mark.parametrize("city", ["SF", "San Francisco"])
+@pytest.mark.parametrize(("day", "key"), [("Saturday", "sat"), ("Sunday", "sun")])
+def test_concierge_uses_city_boundaries(city_weekend, monkeypatch, city, day, key):
+    # Freeze the parser clock at the weekend reported in #45.
+    async def parse(query):
+        return parse_intent_prompt(query, now=datetime.fromisoformat("2026-10-02T09:00:00-07:00"))
+
+    monkeypatch.setattr(discovery, "parse_intent_async", parse)
+    response = TestClient(app).post(
+        "/concierge/itinerary", json={"query": f"date night in {city} this {day}"},
+    )
+    assert response.status_code == 200
+    assert response.json()["anchor_event_id"] == city_weekend[key]
