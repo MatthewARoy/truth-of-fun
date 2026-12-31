@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from functools import cache
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -454,9 +456,49 @@ def overlaps_window(window_start: datetime, window_end: datetime):
     )
 
 
+# Census place GEOIDs and accepted city names. The files live beside this
+# module so the API and workers can query them offline against existing rows.
+_CITY_PRESETS = {
+    "sf": ("0667000", ("san francisco", "sf")),
+    "oakland": ("0653000", ("oakland",)),
+    "san_jose": ("0668000", ("san jose", "san josé")),
+}
+_CITY_BY_NAME = {
+    name: preset for preset, (_, names) in _CITY_PRESETS.items() for name in names
+}
+
+
+@cache
+def _city_boundary(preset: str) -> str:
+    geoid, _ = _CITY_PRESETS[preset]
+    return (Path(__file__).with_name("city_boundaries") / f"{geoid}.geojson").read_text()
+
+
+def _city_filter(preset: str):
+    """A usable point wins, even when a title or address names another city."""
+    boundary = func.ST_GeomFromGeoJSON(_city_boundary(preset))
+    _, names = _CITY_PRESETS[preset]
+    # A centroid is not venue evidence. Keep city-only discovery for an
+    # explicit address component without making that point eligible for routing.
+    component = rf"(^|,)\s*({'|'.join(names)})\s*(,|$)"
+    return or_(
+        and_(
+            Event.location_confidence >= DEFAULT_MIN_LOCATION_CONFIDENCE,
+            func.ST_Covers(boundary, Event.location),
+        ),
+        and_(
+            Event.location_confidence < DEFAULT_MIN_LOCATION_CONFIDENCE,
+            Event.raw_address.regexp_match(component, flags="i"),
+        ),
+    )
+
+
 def _apply_concierge_geography_filter(stmt: object, geography: str | None) -> object:
     if not geography:
         return stmt
+    city = _CITY_BY_NAME.get(geography.strip().casefold())
+    if city:
+        return stmt.where(_city_filter(city))
     geography_like = f"%{geography}%"
     return stmt.where(
         Event.venue_name.ilike(geography_like)
@@ -517,16 +559,6 @@ def _apply_time_preset(
     if time_preset == "this_weekend":
         return weekend_window(now)
     return None, None
-
-
-def _location_keyword_for_preset(location_preset: str | None) -> str | None:
-    if location_preset == "sf":
-        return "San Francisco"
-    if location_preset == "oakland":
-        return "Oakland"
-    if location_preset == "san_jose":
-        return "San Jose"
-    return None
 
 
 @router.get(
@@ -630,14 +662,8 @@ def search_events(
         resolved_category = canonical_category(category) or category.strip()
         stmt = stmt.where(_category_filter(resolved_category))
 
-    location_keyword = _location_keyword_for_preset(location_preset)
-    if location_keyword:
-        geography_like = f"%{location_keyword}%"
-        stmt = stmt.where(
-            Event.venue_name.ilike(geography_like)
-            | Event.raw_address.ilike(geography_like)
-            | Event.title.ilike(geography_like)
-        )
+    if location_preset:
+        stmt = stmt.where(_city_filter(location_preset))
 
     if has_geo and radius_miles is not None:
         radius_meters = radius_miles * 1609.34
